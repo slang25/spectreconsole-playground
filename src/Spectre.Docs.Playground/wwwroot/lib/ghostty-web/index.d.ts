@@ -1,3 +1,6 @@
+/** Options the built-in providers read on each activation. */
+declare type BuiltInLinkOptions = Pick<ITerminalOptions, 'onLinkActivate' | 'linkActivation'>;
+
 export declare class CanvasRenderer {
     private canvas;
     private ctx;
@@ -6,14 +9,37 @@ export declare class CanvasRenderer {
     private cursorStyle;
     private cursorBlink;
     private theme;
+    private liveTheme;
+    private themeInputs;
+    private heldThemes;
+    private sourceBuffer?;
     private devicePixelRatio;
-    private metrics;
+    private readonly followsWindowDevicePixelRatio;
+    private cell;
     private palette;
-    private cursorVisible;
-    private cursorBlinkInterval?;
-    private lastCursorPosition;
+    private cursorBlinkSince?;
+    private blinkDeadline;
+    private focused;
+    private resolvedColors;
+    private frameCursor;
+    private lastCursor;
+    private preedit;
+    private preeditRange;
+    private lastPreeditKey;
+    private lastPreeditRow;
+    private frameCursorCell;
     private lastViewportY;
+    private lastScrollbarState;
     private currentBuffer;
+    private currentHistory?;
+    private currentRowOffset;
+    private currentHistoryLength;
+    private frameLine?;
+    private inkAscents;
+    private glyphPlacements;
+    private glyphMetrics?;
+    private sprites;
+    private readonly downwardSprites;
     private selectionManager?;
     private currentSelectionCoords;
     private hoveredHyperlinkId;
@@ -22,22 +48,15 @@ export declare class CanvasRenderer {
     private previousHoveredLinkRange;
     constructor(canvas: HTMLCanvasElement, options?: RendererOptions);
     /**
-     * Build a CSS font string with proper quoting for font families with spaces.
-     * Example: "Fira Code, monospace" -> '"Fira Code", monospace'
+     * Measure the cell at the device pixel size the glyphs are rasterized at,
+     * like Ghostty sizes faces in physical pixels.
      */
-    private buildFontString;
     private measureFont;
+    /** Cell size in CSS pixels (device pixels over the ratio). */
+    private get metrics();
+    /* Excluded from this release type: syncDevicePixelRatio */
     /**
-     * Remeasure font metrics (call after font loads or changes).
-     * Call this after loading a custom web font to ensure correct measurements.
-     *
-     * Example usage with FontFace API:
-     * ```typescript
-     * const font = new FontFace('Fira Code', 'url(...)');
-     * await font.load();
-     * document.fonts.add(font);
-     * terminal.renderer.remeasureFont();
-     * ```
+     * Remeasure font metrics (call after font loads or changes)
      */
     remeasureFont(): void;
     private rgbToCSS;
@@ -46,63 +65,181 @@ export declare class CanvasRenderer {
      */
     resize(cols: number, rows: number): void;
     /**
-     * Render the terminal buffer to canvas
-     * @param selection Optional selection coordinates for testing (bypasses SelectionManager)
+     * Render the terminal buffer to canvas.
+     *
+     * @returns The inclusive range of viewport rows repainted, or undefined when
+     * the frame changed no rows.
      */
-    render(buffer: IRenderable, forceAll?: boolean, viewportY?: number | {
-        start: {
-            x: number;
-            y: number;
-        };
-        end: {
-            x: number;
-            y: number;
-        };
-    }, scrollbackProvider?: IScrollbackProvider, scrollbarOpacity?: number): void;
+    render(buffer: IRenderable, forceAll?: boolean, viewportY?: number, scrollbackProvider?: IScrollbackProvider, scrollbarOpacity?: number, timestamp?: number): {
+        start: number;
+        end: number;
+    } | undefined;
+    /** Fetch a viewport row from scrollback or the visible screen. */
+    private fetchLine;
     /**
      * Render a single line using two-pass approach:
      * 1. First pass: Draw all cell backgrounds
      * 2. Second pass: Draw all cell text and decorations
+     * (then a third pass redraws tall glyphs of the row below that reach up here)
      *
      * This two-pass approach is necessary for proper rendering of complex scripts
      * like Devanagari where diacritics (like vowel sign ि) can extend LEFT of the
      * base character into the previous cell's visual area. If we draw backgrounds
      * and text in a single pass (cell by cell), the background of cell N would
      * cover any left-extending portions of graphemes from cell N-1.
+     *
+     * Everything is confined to this row's band, so the band's pixels depend only
+     * on this row, the row below it (whose tall glyphs reach up into it) and the
+     * sprites of the row above that spill down into it (recorded in
+     * downwardSprites when that row was last painted). An incremental frame that
+     * repaints the band therefore produces exactly the pixels of a full redraw,
+     * provided the band repaints whenever either neighbor's overflow changes, and
+     * pixels outside the band are never touched.
      */
     private renderLine;
+    private renderLineBand;
+    /** Draw a line's text and decorations (pass 2), in CSS pixels. */
+    private renderLineText;
+    /**
+     * Whether a grid cell is covered by the preedit and so not drawn. Upstream
+     * skips the cells whose column is in the range
+     * (src/renderer/generic.zig:2998-3008 @58deb5f); a wide cell that only
+     * overlaps it is skipped too so its glyph never shows under the preedit.
+     */
+    private underPreedit;
+    /**
+     * Draw the preedit in the terminal's default foreground, underlined across
+     * every cell it covers (`addPreeditCell`, src/renderer/generic.zig:2895-2918,
+     * 3628-3671 @58deb5f), into the band being painted: its own row's, or
+     * without the underline the band above, which shows its upward overflow.
+     * Units past the last column are not drawn. Emoji take the emoji constraint
+     * the committed cell would (upstream applies it to every color glyph,
+     * SharedGrid.zig renderGlyph) over the cells the committed cell's glyph may
+     * use; other text is drawn unconstrained, as upstream's preedit glyphs skip
+     * addGlyph's constraints.
+     */
+    private renderPreedit;
+    /**
+     * The preedit's row as `constraintWidth` reads it: the frame's cells with
+     * the drawn units in place of those they cover, so an emoji unit may grow
+     * into a following blank cell exactly as the committed cell would.
+     */
+    private preeditConstraintRow;
+    /**
+     * Device-pixel position of a column boundary: a whole multiple of the cell,
+     * so adjacent fills meet without a gap or overlap at any DPR.
+     */
+    private deviceX;
+    /** Device-pixel position of a row boundary (see deviceX). */
+    private deviceY;
+    /** CSS font for a cell's style. */
+    private cellFont;
+    /** Text drawn for a cell: its full grapheme cluster, or its single codepoint. */
+    private cellText;
+    /**
+     * Whether a cell's glyph may reach above its own row band: its measured ink
+     * ascent (cached per font and text) plus a margin for hinting, synthetic bold
+     * and anti-aliasing exceeds the baseline offset. This only limits which cells
+     * pass 3 redraws; it is evaluated identically in every frame.
+     */
+    private mayReachRowAbove;
+    /** Match the CSS pixels returned by Canvas measureText for individual glyphs. */
+    private constraintMetrics;
+    /**
+     * Place an emoji, symbol or icon using the same neighboring cells in every
+     * paint pass. Return null for unconstrained text.
+     */
+    private constrainedGlyph;
+    /**
+     * Placement of `text` under `constraint` across `cells` (null when it draws
+     * unchanged), cached by font, text and cells: the constraint must be the one
+     * `glyphConstraint(text)` selects, so the key determines it.
+     */
+    private placeConstrained;
+    /**
+     * Draw a constrained glyph at a cell's CSS-pixel origin. Text is drawn under
+     * the plain devicePixelRatio scale set by the caller; scale the glyph about
+     * its pen origin, then restore it.
+     */
+    private fillPlaced;
     /**
      * Render a cell's background only (Pass 1 of two-pass rendering)
      * Selection highlighting is integrated here to avoid z-order issues with
      * complex glyphs (like Devanagari) that extend outside their cell bounds.
+     * Draws in device pixels: the caller has set an identity transform and passes
+     * the row band's device-pixel edges.
      */
     private renderCellBackground;
     /**
-     * Render a cell's text and decorations (Pass 2 of two-pass rendering)
+     * Draw a cell and return whether its sprite extends into the next band.
      * Selection foreground color is applied here to match the selection background.
      */
     private renderCellText;
+    /** Whether a cell belongs to the hovered OSC 8 hyperlink or regex link range. */
+    private isHoveredLink;
     /**
-     * Render block drawing characters as filled rectangles for pixel-perfect rendering.
-     * Returns true if the character was handled, false if it should be rendered as text.
+     * Run `draw` once per column of a cell, in device pixels on the shared
+     * rounded cell edges, like Ghostty's one-cell decoration sprites.
      */
-    private renderBlockChar;
+    private drawDecorations;
     /**
-     * Render Powerline glyphs as vector shapes for pixel-perfect cell height.
-     * Powerline glyphs (U+E0B0-U+E0BF) are designed to span the full cell height,
-     * but font rendering often makes them slightly taller/shorter than the cell.
-     * Drawing them as paths ensures they exactly fill the cell bounds.
-     * Returns true if the character was handled, false if it should be rendered as text.
+     * Whether a cell is drawn as a built-in sprite instead of font text.
+     * Grapheme clusters keep font text.
      */
-    private renderPowerlineGlyph;
+    private isSpriteCell;
     /**
-     * Render cursor
+     * Draw a sprite cell in the current fill style and alpha, on the device-pixel
+     * edges its background uses, so neighbouring sprites tile without seams.
+     */
+    private renderCellSprite;
+    /** A sprite cell's cached operations and the device pixel of its top-left. */
+    private cellSprite;
+    /**
+     * The cursor a frame draws in `style`. Ported from libghostty-vt 1.1.0
+     * (vt-1.1.0 @ 58deb5fb) `src/renderer/generic.zig`: `rebuildCells` cursor
+     * color (2789-2826) and block cursor text color (2854-2884), and `addCursor`
+     * (3539-3626): on a wide character, or on its spacer tail, it covers both cells.
+     * Only the theme's own cursor/cursorAccent stand for the `cursor-color` and
+     * `cursor-text` configuration; its defaults do not.
+     */
+    private frameCursorFor;
+    /**
+     * The preedit's colors: the terminal's default foreground and background
+     * (upstream `state.colors`, generic.zig:2900-2904 and 1676-1680 @58deb5f),
+     * which follow OSC 10/11 and reverse video, else the theme's.
+     */
+    private preeditColors;
+    /**
+     * Text color under a block cursor for a theme background the terminal could
+     * not take. A translucent background is drawn at full opacity. A fully
+     * transparent one has no color of its own, so the text is black or white,
+     * whichever contrasts more with the cursor `fill` (black if it is unknown).
+     * Opaque and invalid backgrounds are returned unchanged.
+     */
+    private defaultCursorText;
+    /** `color` as the canvas resolves it for a fill (see ResolvedColor). */
+    private resolveColor;
+    /** Text color of the cell at (x, y) under a block cursor, if it is under one. */
+    private cursorTextColor;
+    /**
+     * Fill the cursor sprite in its row band. The caller has set an identity
+     * transform; `top`/`bottom` are the band's device-pixel edges, and cell edges
+     * are rounded like the backgrounds, so every frame draws the same pixels.
+     * The canvas has no padding for a bar centered on the grid's left edge, so
+     * such a bar starts at that edge instead.
      */
     private renderCursor;
+    /* Excluded from this release type: nextCursorBlink */
     private startCursorBlink;
     private stopCursorBlink;
+    /* Excluded from this release type: resetCursorBlink */
+    /* Excluded from this release type: setFocus */
     /**
-     * Update theme colors
+     * Update theme colors. Live frames use the new theme from the next render.
+     * A synchronized-output frame keeps the theme it was captured with: the
+     * engine colors change together with this call, so a capture taken since
+     * the previous call matches the outgoing live theme and is pinned to it
+     * here (a capture pinned earlier keeps its older theme).
      */
     setTheme(theme: ITheme): void;
     /**
@@ -113,6 +250,7 @@ export declare class CanvasRenderer {
      * Update font family
      */
     setFontFamily(family: string): void;
+    /* Excluded from this release type: setPreedit */
     /**
      * Update cursor style
      */
@@ -130,7 +268,15 @@ export declare class CanvasRenderer {
      * @param opacity Opacity level (0-1) for fade in/out effect
      */
     private renderScrollbar;
+    /**
+     * Cell size in CSS pixels, for layout. Pixel sizes sent to the PTY use the
+     * device-pixel backing store instead (see FontMetrics).
+     */
     getMetrics(): FontMetrics;
+    /* Excluded from this release type: getCellMetrics */
+    /* Excluded from this release type: getFrameCursorCell */
+    /* Excluded from this release type: getDevicePixelRatio */
+    /* Excluded from this release type: surfacePoint */
     /**
      * Get canvas element (needed by SelectionManager)
      */
@@ -176,6 +322,13 @@ export declare class CanvasRenderer {
     dispose(): void;
 }
 
+/** Standalone providers can supply just the base codepoint of each cell. */
+declare interface Cell {
+    getCodepoint(): number;
+    getChars?(): string;
+    getWidth?(): number;
+}
+
 /**
  * Cell style flags (bitfield)
  */
@@ -187,7 +340,25 @@ export declare enum CellFlags {
     INVERSE = 16,
     INVISIBLE = 32,
     BLINK = 64,
-    FAINT = 128
+    FAINT = 128,
+    OVERLINE = 256
+}
+
+/** The whole cell in device pixels. */
+declare interface CellMetrics extends DecorationMetrics {
+    width: number;
+    height: number;
+    /** Distance from the cell top to the baseline. */
+    baseline: number;
+    /** Unrounded advance, used to centre glyphs in a wider cell. */
+    faceWidth: number;
+    /** Unrounded line height. */
+    faceHeight: number;
+    /**
+     * Offset of the bottom of the face from the bottom of the cell (unrounded,
+     * +Y up): where the face sits after the baseline was rounded.
+     */
+    faceY: number;
 }
 
 /**
@@ -199,12 +370,27 @@ export declare interface Cursor {
     visible: boolean;
 }
 
-export declare const DEFAULT_THEME: Required<ITheme>;
+/** Decoration and sprite geometry of a cell, in device pixels. Positions are from the cell top. */
+declare interface DecorationMetrics {
+    boxThickness: number;
+    cursorThickness: number;
+    underlinePosition: number;
+    underlineThickness: number;
+    strikethroughPosition: number;
+    strikethroughThickness: number;
+    /** May be negative (above the cell). */
+    overlinePosition: number;
+    overlineThickness: number;
+    /** Constraint height for Nerd Font icons (unrounded). */
+    iconHeight: number;
+    /** Constraint height for icons limited to one cell width (unrounded). */
+    iconHeightSingle: number;
+}
 
 /**
  * Dirty state from RenderState
  */
-declare enum DirtyState {
+export declare enum DirtyState {
     NONE = 0,
     PARTIAL = 1,
     FULL = 2
@@ -212,7 +398,8 @@ declare enum DirtyState {
 
 export declare class EventEmitter<T> {
     private listeners;
-    fire(arg: T): void;
+    get hasListeners(): boolean;
+    fire(arg: T, shouldContinue?: () => boolean): void;
     event: IEvent<T>;
     dispose(): void;
 }
@@ -224,6 +411,7 @@ export declare class FitAddon implements ITerminalAddon {
     private _lastCols?;
     private _lastRows?;
     private _isResizing;
+    private _fontMetricsListener?;
     /**
      * Activate the addon (called by Terminal.loadAddon)
      */
@@ -239,6 +427,7 @@ export declare class FitAddon implements ITerminalAddon {
      * Does nothing if dimensions cannot be calculated or haven't changed.
      */
     fit(): void;
+    private _handleFontMetricsChange;
     /**
      * Propose dimensions to fit the terminal to its container
      *
@@ -263,6 +452,14 @@ export declare class FitAddon implements ITerminalAddon {
     observeResize(): void;
 }
 
+/**
+ * Cell size in CSS pixels. The grid is laid out in whole device pixels, so at
+ * a fractional devicePixelRatio (or an odd device size at DPR 2) these values
+ * are fractions: device pixels divided by the ratio. Use them for CSS layout.
+ * Pixel sizes reported to applications and the PTY are device pixels, the
+ * canvas backing store (`getCanvas().width` x `.height`), not these CSS
+ * values (see Terminal.onFontMetricsChange).
+ */
 export declare interface FontMetrics {
     width: number;
     height: number;
@@ -275,17 +472,36 @@ export declare interface FontMetrics {
  * Main Ghostty WASM wrapper class
  */
 export declare class Ghostty {
+    /** Raw instance exports (kept raw: tests read `exports.memory`). */
     private exports;
     private memory;
+    private readonly impl;
+    /**
+     * @param wasmInstance An instantiated libghostty-vt WASM module. Its ABI is
+     * validated here; a malformed or mismatched module throws.
+     */
     constructor(wasmInstance: WebAssembly.Instance);
     createKeyEncoder(): KeyEncoder;
     createTerminal(cols?: number, rows?: number, config?: GhosttyTerminalConfig): GhosttyTerminal;
+    /** Restore an independent terminal from an owned snapshot, keeping its size and modes. */
+    restoreTerminal(snapshot: Uint8Array, config?: GhosttyTerminalConfig): GhosttyTerminal;
+    /**
+     * Load the WASM module from a path or URL. Base64 `data:` URLs are decoded
+     * without a fetch, so `connect-src` need not allow `data:`. Without a path,
+     * uses the copy embedded in the packaged build, else resolves
+     * `ghostty-vt.wasm` next to the package root.
+     * Unreadable/uncompilable candidate paths fall through to the next
+     * candidate (all reasons are reported if none works); a module that
+     * compiles but fails ABI validation throws immediately.
+     */
     static load(wasmPath?: string): Promise<Ghostty>;
-    private static loadFromPath;
+    private static compileFromPath;
+    private static fromModule;
 }
 
 /**
- * Cell structure matching ghostty_cell_t in C (16 bytes)
+ * Public renderer cell DTO. The bridge translates upstream render cells into
+ * this stable shape.
  */
 export declare interface GhosttyCell {
     codepoint: number;
@@ -299,83 +515,164 @@ export declare interface GhosttyCell {
     width: number;
     hyperlink_id: number;
     grapheme_len: number;
+    /** Whether fg/bg are the default colors (absent: unknown; renderers treat black bg as default). */
+    fg_default?: boolean;
+    bg_default?: boolean;
+    /** No native RGB background: leave the canvas theme (including its alpha) visible. */
+    bg_use_theme?: boolean;
+    /**
+     * SGR 4:x variant: 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed.
+     * When absent, CellFlags.UNDERLINE denotes a single underline.
+     */
+    underline_style?: UnderlineStyle;
+    /** Underline color (SGR 58) as 0xRRGGBB; -1 or absent: the text color. */
+    underline_color?: number;
 }
 
 /**
- * GhosttyTerminal - High-performance terminal emulator
+ * GhosttyTerminal - one terminal emulator instance.
  *
- * Uses Ghostty's native RenderState for optimal performance:
- * - ONE call to update all state (renderStateUpdate)
- * - ONE call to get all cells (getViewport)
- * - No per-row WASM boundary crossings!
+ * Render reads follow the RenderState model: `update()` refreshes the render
+ * snapshot (dirty state persists until `markClean()`), `getViewport()` returns
+ * all active-screen cells at once.
+ *
+ * The native viewport is the one authority for which rows are visible
+ * (`getScrollState`, `scrollViewport`); `getRenderView()` reads those rows.
+ * `getLine`, `getViewport`, `getCursor`, `getGrapheme*`, `getHyperlinkUri`
+ * and `isRowWrapped` keep their active-screen meaning however the viewport is
+ * scrolled, and no read moves it.
  */
 export declare class GhosttyTerminal {
-    private exports;
-    private memory;
-    private handle;
+    private readonly impl;
     private _cols;
     private _rows;
-    /** Size of GhosttyCell in WASM (16 bytes) */
-    private static readonly CELL_SIZE;
-    /** Reusable buffer for viewport operations */
-    private viewportBufferPtr;
-    private viewportBufferSize;
-    /** Cell pool for zero-allocation rendering */
-    private cellPool;
-    constructor(exports: GhosttyWasmExports, memory: WebAssembly.Memory, cols?: number, rows?: number, config?: GhosttyTerminalConfig);
+    private freed;
+    private pendingHighSurrogate;
+    /** Use-after-free-checked wrapper of the bridge's render view (created on first use). */
+    private renderView;
+    /** Active render hold seen last (0: none) and when it was first seen (see `getPresentation`). */
+    private holdId;
+    private holdSince;
+    /** Monotonic milliseconds for the hold timeout; replaceable in tests. */
+    private clock;
+    constructor(exports: RawExports, memory: WebAssembly.Memory, colsOrSnapshot?: number | {
+        snapshot: Uint8Array;
+        config?: GhosttyTerminalConfig;
+    }, rows?: number, config?: GhosttyTerminalConfig);
     get cols(): number;
     get rows(): number;
+    /** Capture native state in an independent, version-specific byte array. */
+    snapshot(): Uint8Array;
+    /* Excluded from this release type: getSnapshotMetadata */
+    /** Feed VT data. An empty write is a no-op. */
     write(data: string | Uint8Array): void;
+    /** Feed bytes up to and including the first requested native parser boundary. */
+    writeUntil(data: Uint8Array, boundaries: readonly VTBoundary[]): VTWriteResult;
+    /* Excluded from this release type: getScrollState */
+    /* Excluded from this release type: scrollViewport */
+    /* Excluded from this release type: getRenderView */
     resize(cols: number, rows: number): void;
+    /** Release the terminal. Idempotent; every other method throws afterwards. */
     free(): void;
     /**
-     * Update render state from terminal.
-     *
-     * This syncs the RenderState with the current Terminal state.
-     * The dirty state (full/partial/none) is stored in the WASM RenderState
-     * and can be queried via isRowDirty(). When dirty==full, isRowDirty()
-     * returns true for ALL rows.
-     *
-     * The WASM layer automatically detects screen switches (normal <-> alternate)
-     * and returns FULL dirty state when switching screens (e.g., vim exit).
-     *
-     * Safe to call multiple times - dirty state persists until markClean().
+     * The real cell size in pixels (rounded to integers). Size reports (XTWINOPS
+     * 14/16/18 t, mode 2048) are declined until it is set, instead of reporting
+     * invented pixel values. A change re-applies the size natively, which ends a
+     * synchronized-output hold and sends a mode 2048 report if enabled.
+     */
+    setCellPixelSize(widthPx: number, heightPx: number): void;
+    /** The active screen's Kitty keyboard protocol flags. */
+    getKittyKeyboardFlags(): number;
+    /**
+     * The default cursor. Applied immediately while the program hasn't selected a
+     * cursor (DECSCUSR); otherwise kept for the next RIS or DECSCUSR 0.
+     */
+    setDefaultCursorStyle(style: 'block' | 'underline' | 'bar', blink: boolean): void;
+    /* Excluded from this release type: setScrollbackLimit */
+    /* Excluded from this release type: setColors */
+    /* Excluded from this release type: encodeMouseEvent */
+    /* Excluded from this release type: resetMouseEncoder */
+    /* Excluded from this release type: encodePaste */
+    /* Excluded from this release type: measurePreedit */
+    /* Excluded from this release type: encodeFocus */
+    /* Excluded from this release type: enableHostEvents */
+    /* Excluded from this release type: setProgramStatusEnabled */
+    /* Excluded from this release type: setClipboardWriteEnabled */
+    /* Excluded from this release type: takeHostEvents */
+    /* Excluded from this release type: enableRenderHold */
+    /* Excluded from this release type: releaseRenderHold */
+    /* Excluded from this release type: isPresentationHeld */
+    /* Excluded from this release type: renderHoldDeadline */
+    /* Excluded from this release type: getPresentation */
+    /** Track the active hold; a new hold id restarts the timeout. Returns the id. */
+    private noteRenderHold;
+    /* Excluded from this release type: selectionGesture */
+    /* Excluded from this release type: resetSelectionGesture */
+    /* Excluded from this release type: createSearch */
+    /**
+     * Select from `start` (the anchor) to `end`, both in the active screen's
+     * SCREEN space (`y` = absolute buffer row: history first, then the active
+     * area). The terminal tracks the endpoints, so the selection moves with its
+     * content through output, history pruning, ED3 and reflow; endpoints whose
+     * rows are pruned are remapped to the oldest retained row. Switching between
+     * primary and alternate screen, or a full reset, clears it. Throws RangeError
+     * for points outside the active screen.
+     */
+    setSelectionRange(start: ScreenPoint, end: ScreenPoint): void;
+    /**
+     * The active screen's selection endpoints as they are now (read on every
+     * call; never cache them across writes or resizes).
+     */
+    getSelectionRange(): ScreenSelection | null;
+    /**
+     * Bounds of the logical (soft-wrapped) line under the active screen's
+     * SCREEN point (`x`, `y`), read now: SCREEN points, both inclusive, `start`
+     * before `end`. Uses Ghostty's line selection, so a semantic prompt state
+     * change (prompt, input, output) bounds the line and leading and trailing
+     * blanks (empty cells, NUL, space, tab) are excluded. Does not change the
+     * selection. Undefined for a point outside the active screen or a line with
+     * no non-blank content.
+     */
+    getLogicalLine(x: number, y: number): {
+        start: ScreenPoint;
+        end: ScreenPoint;
+    } | undefined;
+    /** Remove the active screen's selection. */
+    clearSelection(): void;
+    /**
+     * The selection as copy text, formatted like Ghostty's own copy (plain, soft
+     * wraps unwrapped, trailing blanks trimmed, spacers of wide characters
+     * omitted, full graphemes). '' when there is no selection.
+     */
+    getSelectionText(): string;
+    /**
+     * Update render state from terminal. Safe to call repeatedly; the dirty
+     * state (full/partial/none) persists until markClean(), and a primary <->
+     * alternate screen switch reports FULL.
      */
     update(): DirtyState;
     /**
-     * Get cursor state from render state.
-     * Ensures render state is fresh by calling update().
+     * Active-screen cursor (refreshes the render state first): active-area
+     * position and logical visibility, also while the native viewport is
+     * scrolled (the render view has the viewport-relative cursor).
      */
     getCursor(): RenderStateCursor;
-    /**
-     * Get default colors from render state
-     */
+    /** Default colors from render state */
     getColors(): RenderStateColors;
-    /**
-     * Check if a specific row is dirty
-     */
+    /** Check if a specific row is dirty */
     isRowDirty(y: number): boolean;
-    /**
-     * Mark render state as clean (call after rendering)
-     */
+    /** Mark render state as clean (call after rendering) */
     markClean(): void;
     /**
-     * Get ALL viewport cells in ONE WASM call - the key performance optimization!
-     * Returns a reusable cell array (zero allocation after warmup).
+     * All active-screen cells, row-major. Returns a reusable pool: do not retain
+     * it across calls.
      */
     getViewport(): GhosttyCell[];
-    /**
-     * Get line - for compatibility, extracts from viewport.
-     * Ensures render state is fresh by calling update().
-     * Returns a COPY of the cells to avoid pool reference issues.
-     */
+    /** One active-screen row as deep copies (safe to retain), or null if out of range. */
     getLine(y: number): GhosttyCell[] | null;
     /** For compatibility with old API */
     isDirty(): boolean;
-    /**
-     * Check if a full redraw is needed (screen change, resize, etc.)
-     * Note: This calls update() to ensure fresh state. Safe to call multiple times.
-     */
+    /** Check if a full redraw is needed (screen change, resize, etc.) */
     needsFullRedraw(): boolean;
     /** Mark render state as clean after rendering */
     clearDirty(): void;
@@ -383,6 +680,8 @@ export declare class GhosttyTerminal {
     hasBracketedPaste(): boolean;
     hasFocusEvents(): boolean;
     hasMouseTracking(): boolean;
+    /** XTSHIFTESCAPE: true to report Shift, false to bypass, undefined for host defaults. */
+    getMouseShiftCapture(): boolean | undefined;
     /** Get dimensions - for compatibility */
     getDimensions(): {
         cols: number;
@@ -391,13 +690,17 @@ export declare class GhosttyTerminal {
     /** Get number of scrollback lines (history, not including active screen) */
     getScrollbackLength(): number;
     /**
-     * Get a line from the scrollback buffer.
-     * Ensures render state is fresh by calling update().
+     * Get a line from the scrollback buffer (fresh objects).
      * @param offset 0 = oldest line, (length-1) = most recent scrollback line
      */
     getScrollbackLine(offset: number): GhosttyCell[] | null;
-    /** Check if a row in the active screen is wrapped (soft-wrapped to next line) */
+    /** Whether an active-screen row continues the previous row (soft wrap). */
     isRowWrapped(row: number): boolean;
+    /**
+     * Whether a scrollback line continues the previous line (soft wrap).
+     * @param offset 0 = oldest line, (length-1) = most recent scrollback line
+     */
+    isScrollbackRowWrapped(offset: number): boolean;
     /**
      * Get the hyperlink URI for a cell at the given position.
      * @param row Row index (0-based, in active viewport)
@@ -406,129 +709,64 @@ export declare class GhosttyTerminal {
      */
     getHyperlinkUri(row: number, col: number): string | null;
     /**
+     * Get the hyperlink URI for a cell in the scrollback buffer.
+     * @param offset Scrollback line offset (0 = oldest, scrollback_len-1 = newest)
+     * @param col Column index (0-based)
+     */
+    getScrollbackHyperlinkUri(offset: number, col: number): string | null;
+    /**
      * Check if there are pending responses from the terminal.
      * Responses are generated by escape sequences like DSR (Device Status Report).
      */
     hasResponse(): boolean;
     /**
-     * Read pending responses from the terminal.
-     * Returns the response string, or null if no responses pending.
-     *
-     * Responses are generated by escape sequences that require replies:
-     * - DSR 6 (cursor position): Returns \x1b[row;colR
-     * - DSR 5 (operating status): Returns \x1b[0n
+     * Read pending responses (in order, at most 256 bytes per call), or null if
+     * none are pending. Loop until null to drain.
      */
     readResponse(): string | null;
     /**
-     * Query arbitrary terminal mode by number
+     * Query arbitrary terminal mode by number (unknown modes report false).
      * @param mode Mode number (e.g., 25 for cursor visibility, 2004 for bracketed paste)
      * @param isAnsi True for ANSI modes, false for DEC modes (default: false)
      */
     getMode(mode: number, isAnsi?: boolean): boolean;
-    private initCellPool;
-    private parseCellsIntoPool;
-    /** Small buffer for grapheme lookups (reused to avoid allocation) */
-    private graphemeBuffer;
-    private graphemeBufferPtr;
     /**
      * Get all codepoints for a grapheme cluster at the given position.
-     * For most cells this returns a single codepoint, but for complex scripts
-     * (Hindi, emoji with ZWJ, etc.) it returns multiple codepoints.
-     * @returns Array of codepoints, or null on error
+     * @returns Array of codepoints, or null for invalid coordinates
      */
     getGrapheme(row: number, col: number): number[] | null;
-    /**
-     * Get a string representation of the grapheme at the given position.
-     * This properly handles complex scripts like Hindi, emoji with ZWJ, etc.
-     */
+    /** The grapheme cluster at the given position as a string (' ' when empty). */
     getGraphemeString(row: number, col: number): string;
     /**
      * Get all codepoints for a grapheme cluster in the scrollback buffer.
      * @param offset Scrollback line offset (0 = oldest)
-     * @param col Column index
-     * @returns Array of codepoints, or null on error
      */
     getScrollbackGrapheme(offset: number, col: number): number[] | null;
-    /**
-     * Get a string representation of a grapheme in the scrollback buffer.
-     */
+    /** A scrollback grapheme cluster as a string (' ' when empty). */
     getScrollbackGraphemeString(offset: number, col: number): string;
-    private invalidateBuffers;
+    private assertLive;
 }
 
 /**
- * Terminal configuration (passed to ghostty_terminal_new_with_config)
- * All color values use 0xRRGGBB format. A value of 0 means "use default".
+ * Terminal configuration.
+ * RGB values use 0xRRGGBB. Without colorPresence, 0 means "use the default";
+ * explicit presence distinguishes pure black from the default.
  */
 declare interface GhosttyTerminalConfig {
+    /** Native page-granular physical-line budget; zero disables history. */
     scrollbackLimit?: number;
     fgColor?: number;
     bgColor?: number;
     cursorColor?: number;
     palette?: number[];
-}
-
-/**
- * Interface for libghostty-vt WASM exports
- */
-declare interface GhosttyWasmExports extends WebAssembly.Exports {
-    memory: WebAssembly.Memory;
-    ghostty_wasm_alloc_opaque(): number;
-    ghostty_wasm_free_opaque(ptr: number): void;
-    ghostty_wasm_alloc_u8_array(len: number): number;
-    ghostty_wasm_free_u8_array(ptr: number, len: number): void;
-    ghostty_wasm_alloc_u16_array(len: number): number;
-    ghostty_wasm_free_u16_array(ptr: number, len: number): void;
-    ghostty_wasm_alloc_u8(): number;
-    ghostty_wasm_free_u8(ptr: number): void;
-    ghostty_wasm_alloc_usize(): number;
-    ghostty_wasm_free_usize(ptr: number): void;
-    ghostty_sgr_new(allocator: number, parserPtrPtr: number): number;
-    ghostty_sgr_free(parser: number): void;
-    ghostty_sgr_reset(parser: number): void;
-    ghostty_sgr_set_params(parser: number, paramsPtr: number, subsPtr: number, paramsLen: number): number;
-    ghostty_sgr_next(parser: number, attrPtr: number): boolean;
-    ghostty_sgr_attribute_tag(attrPtr: number): number;
-    ghostty_sgr_attribute_value(attrPtr: number, tagPtr: number): number;
-    ghostty_wasm_alloc_sgr_attribute(): number;
-    ghostty_wasm_free_sgr_attribute(ptr: number): void;
-    ghostty_key_encoder_new(allocator: number, encoderPtrPtr: number): number;
-    ghostty_key_encoder_free(encoder: number): void;
-    ghostty_key_encoder_setopt(encoder: number, option: number, valuePtr: number): number;
-    ghostty_key_encoder_encode(encoder: number, eventPtr: number, bufPtr: number, bufLen: number, writtenPtr: number): number;
-    ghostty_key_event_new(allocator: number, eventPtrPtr: number): number;
-    ghostty_key_event_free(event: number): void;
-    ghostty_key_event_set_action(event: number, action: number): void;
-    ghostty_key_event_set_key(event: number, key: number): void;
-    ghostty_key_event_set_mods(event: number, mods: number): void;
-    ghostty_key_event_set_utf8(event: number, ptr: number, len: number): void;
-    ghostty_terminal_new(cols: number, rows: number): TerminalHandle;
-    ghostty_terminal_new_with_config(cols: number, rows: number, configPtr: number): TerminalHandle;
-    ghostty_terminal_free(terminal: TerminalHandle): void;
-    ghostty_terminal_resize(terminal: TerminalHandle, cols: number, rows: number): void;
-    ghostty_terminal_write(terminal: TerminalHandle, dataPtr: number, dataLen: number): void;
-    ghostty_render_state_update(terminal: TerminalHandle): number;
-    ghostty_render_state_get_cols(terminal: TerminalHandle): number;
-    ghostty_render_state_get_rows(terminal: TerminalHandle): number;
-    ghostty_render_state_get_cursor_x(terminal: TerminalHandle): number;
-    ghostty_render_state_get_cursor_y(terminal: TerminalHandle): number;
-    ghostty_render_state_get_cursor_visible(terminal: TerminalHandle): boolean;
-    ghostty_render_state_get_bg_color(terminal: TerminalHandle): number;
-    ghostty_render_state_get_fg_color(terminal: TerminalHandle): number;
-    ghostty_render_state_is_row_dirty(terminal: TerminalHandle, row: number): boolean;
-    ghostty_render_state_mark_clean(terminal: TerminalHandle): void;
-    ghostty_render_state_get_viewport(terminal: TerminalHandle, bufPtr: number, bufLen: number): number;
-    ghostty_render_state_get_grapheme(terminal: TerminalHandle, row: number, col: number, bufPtr: number, bufLen: number): number;
-    ghostty_terminal_is_alternate_screen(terminal: TerminalHandle): boolean;
-    ghostty_terminal_has_mouse_tracking(terminal: TerminalHandle): number;
-    ghostty_terminal_get_mode(terminal: TerminalHandle, mode: number, isAnsi: boolean): number;
-    ghostty_terminal_get_scrollback_length(terminal: TerminalHandle): number;
-    ghostty_terminal_get_scrollback_line(terminal: TerminalHandle, offset: number, bufPtr: number, bufLen: number): number;
-    ghostty_terminal_get_scrollback_grapheme(terminal: TerminalHandle, offset: number, col: number, bufPtr: number, bufLen: number): number;
-    ghostty_terminal_is_row_wrapped(terminal: TerminalHandle, row: number): number;
-    ghostty_terminal_get_hyperlink_uri(terminal: TerminalHandle, row: number, col: number, bufPtr: number, bufLen: number): number;
-    ghostty_terminal_has_response(terminal: TerminalHandle): boolean;
-    ghostty_terminal_read_response(terminal: TerminalHandle, bufPtr: number, bufLen: number): number;
+    /** Explicit color presence; when absent, a 0 color means the default. */
+    colorPresence?: {
+        foreground?: boolean;
+        background?: boolean;
+        cursor?: boolean;
+        /** Bit i marks palette[i] as explicitly set, including pure black. */
+        palette?: number;
+    };
 }
 
 /**
@@ -583,6 +821,10 @@ declare interface IBufferCell {
     isItalic(): number;
     /** Whether cell has underline style */
     isUnderline(): number;
+    /** SGR 4 variant, or UnderlineStyle.NONE when not underlined. */
+    getUnderlineStyle(): UnderlineStyle;
+    /** Whether the cell has an overline (SGR 53). */
+    isOverline(): number;
     /** Whether cell has strikethrough style */
     isStrikethrough(): number;
     /** Whether cell has blink style */
@@ -615,7 +857,7 @@ export declare interface IBufferCellPosition {
 declare interface IBufferLine {
     /** Length of the line (in columns) */
     readonly length: number;
-    /** Whether this line wraps to the next line */
+    /** Whether this line continues the previous line (a soft wrap, as in xterm.js) */
     readonly isWrapped: boolean;
     /**
      * Get a cell from this line
@@ -631,16 +873,6 @@ declare interface IBufferLine {
      * @returns String representation of the line
      */
     translateToString(trimRight?: boolean, startColumn?: number, endColumn?: number): string;
-}
-
-/**
- * Minimal buffer line interface for URL detection
- */
-declare interface IBufferLineForUrlProvider {
-    length: number;
-    getCell(x: number): {
-        getCodepoint(): number;
-    } | undefined;
 }
 
 /**
@@ -703,7 +935,7 @@ export declare interface ILink {
     text: string;
     /** The range of the link in the buffer (may span multiple lines) */
     range: IBufferRange_2;
-    /** Called when the link is activated (clicked with modifier) */
+    /** Called on a link click. The provider decides which modifiers are required. */
     activate(event: MouseEvent): void;
     /** Optional: called when mouse enters/leaves the link */
     hover?(isHovered: boolean): void;
@@ -749,10 +981,17 @@ export declare class InputHandler {
     private container;
     private inputElement?;
     private onDataCallback;
+    private onBinaryCallback?;
+    private isInputEnabled?;
+    private win32InputMode?;
     private onBellCallback;
     private onKeyCallback?;
     private customKeyEventHandler?;
     private getModeCallback?;
+    private getTerminalCallback?;
+    private keyupListener;
+    private readonly forwardedNativeKeys;
+    private readonly clearForwardedNativeKeys;
     private onCopyCallback?;
     private mouseConfig?;
     private keydownListener;
@@ -767,10 +1006,20 @@ export declare class InputHandler {
     private mousemoveListener;
     private wheelListener;
     private isComposing;
-    private compositionJustEnded;
-    private pendingKeyAfterComposition;
+    private compositionTarget;
+    private compositionCancelled;
+    private preeditHandler?;
+    private committedInputClear?;
+    private readonly handleCompositionFocusOut;
     private isDisposed;
     private mouseButtonsPressed;
+    private nativeMouseButtons;
+    private localMouseButtons;
+    private readonly mouseTextDecoder;
+    private readonly handleOutsideMouseMove;
+    private readonly handleOutsideMouseUp;
+    private readonly handleMouseBlur;
+    private readonly handleContainerBeforeInput;
     private lastKeyDownData;
     private lastKeyDownTime;
     private lastPasteData;
@@ -793,13 +1042,18 @@ export declare class InputHandler {
      * @param onCopy - Optional callback to handle copy (Cmd+C/Ctrl+C with selection)
      * @param inputElement - Optional input element for beforeinput events
      * @param mouseConfig - Optional mouse tracking configuration
+     * @param win32InputMode - Live host opt-in to ConPTY records on a mode-9001 terminal
      */
-    constructor(ghostty: Ghostty, container: HTMLElement, onData: (data: string) => void, onBell: () => void, onKey?: (keyEvent: IKeyEvent) => void, customKeyEventHandler?: (event: KeyboardEvent) => boolean | undefined, getMode?: (mode: number) => boolean, onCopy?: () => boolean, inputElement?: HTMLElement, mouseConfig?: MouseTrackingConfig);
+    constructor(ghostty: Ghostty, container: HTMLElement, onData: (data: string, preserveSelection?: boolean, userInput?: boolean) => void, onBell: () => void, onKey?: (keyEvent: IKeyEvent) => void, customKeyEventHandler?: (event: KeyboardEvent) => boolean, getMode?: (mode: number) => boolean, onCopy?: () => boolean, inputElement?: HTMLElement, mouseConfig?: MouseTrackingConfig, getTerminal?: () => GhosttyTerminal | undefined, onBinary?: (data: string) => boolean, isInputEnabled?: () => boolean, win32InputMode?: () => boolean);
     /**
      * Set custom key event handler (for runtime updates)
-     * Returns: true = terminal handles it, false = let it bubble, undefined = default processing
      */
-    setCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean | undefined): void;
+    setCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void;
+    /* Excluded from this release type: setPreeditHandler */
+    /* Excluded from this release type: cancelComposition */
+    private setPreedit;
+    /** Leave the composition state without sending anything. */
+    private endComposition;
     /**
      * Attach keyboard event listeners to container
      */
@@ -827,6 +1081,8 @@ export declare class InputHandler {
      * @param event - KeyboardEvent
      */
     private handleKeyDown;
+    private nativeTerminal;
+    private encodeNativeKey;
     /**
      * Handle paste event from clipboard
      * @param event - ClipboardEvent
@@ -842,7 +1098,8 @@ export declare class InputHandler {
      */
     private handleCompositionStart;
     /**
-     * Handle compositionupdate event
+     * Handle compositionupdate event: the in-progress text replaces the preedit
+     * (upstream `Surface.preeditCallback`, src/Surface.zig:2707-2776 @58deb5f).
      */
     private handleCompositionUpdate;
     /**
@@ -850,13 +1107,21 @@ export declare class InputHandler {
      */
     private handleCompositionEnd;
     /**
-     * Process the pending key that was queued during composition
+     * Remove committed or abandoned composition text from the input element,
+     * which the browser leaves there (composition edits cannot be cancelled).
+     * Otherwise the element accumulates everything typed through an IME, and an
+     * input method that reads the text before the caret could recompose and
+     * resend it. The clear waits for the next task, so the browser has finished
+     * the commit, and is skipped if a composition is active then or the value
+     * was replaced meanwhile (the context menu's copy text).
      */
-    private processPendingKeyAfterComposition;
+    private clearCommittedInput;
     /**
      * Cleanup text nodes in container after composition
      */
     private cleanupCompositionTextNodes;
+    /** Pointer position on the canvas in the units of getCellDimensions(). */
+    private surfacePoint;
     /**
      * Convert pixel coordinates to terminal cell coordinates
      */
@@ -879,6 +1144,15 @@ export declare class InputHandler {
      * Send mouse event to terminal
      */
     private sendMouseEvent;
+    /** Reset host gesture ownership and native motion history after blur/reset. */
+    resetMouseState(): void;
+    private mouseButtonMask;
+    private nativeMouseButton;
+    private nativeMotionButton;
+    private nativeMouseEnabled;
+    private sendNativeMouse;
+    /** Called by Terminal's capture-phase wheel router, after custom host policy. */
+    handleNativeWheel(event: WheelEvent): boolean;
     /**
      * Handle mousedown event
      */
@@ -946,13 +1220,38 @@ export declare class InputHandler {
 }
 
 export declare interface IRenderable {
+    /**
+     * Native visible viewport, distinct from the public active-buffer facade.
+     * When present the renderer draws it (and its `getScrollState()`) instead
+     * of stitching history from a scrollback provider.
+     */
+    getRenderView?(): IRenderable;
+    getScrollState?(): NativeScrollState;
     getLine(y: number): GhosttyCell[] | null;
+    /**
+     * `style`/`blinking`, when reported, override the renderer's cursor options.
+     * `wideTail` reports a cursor on a wide character's spacer tail; when absent
+     * the renderer derives it from the row.
+     * A native view also reports the viewport cell of the cursor (-1 while its
+     * row is not visible), independent of the terminal's cursor visibility.
+     */
     getCursor(): {
         x: number;
         y: number;
         visible: boolean;
-        style?: 'block' | 'underline' | 'bar';
+        style?: 'block' | 'bar' | 'underline';
+        blinking?: boolean;
+        wideTail?: boolean;
+        viewportX?: number;
+        viewportY?: number;
     };
+    /**
+     * Terminal colors (RenderState colors). When present, the cursor uses the
+     * terminal's cursor color (configured or OSC 12), else its foreground, and a
+     * block cursor's text uses its background, unless the theme sets
+     * `cursorAccent`. Without it the cursor uses the theme's colors.
+     */
+    getColors?(): RenderViewColors;
     getDimensions(): {
         cols: number;
         rows: number;
@@ -967,11 +1266,28 @@ export declare interface IRenderable {
      * For simple cells, returns the single character.
      */
     getGraphemeString?(row: number, col: number): string;
+    /**
+     * What to draw instead of this buffer, if anything: during a render hold
+     * (synchronized output, mode 2026) the frame captured when the hold began.
+     * Displayed only at the bottom of the viewport with no selection, so a held
+     * frame is never mixed with live history rows or a live selection overlay
+     * (those views show the live screen while the hold continues).
+     */
+    getPresentation?(): IRenderable;
+    /** Optional captured history length on a presentation view. */
+    getScrollbackLength?(): number;
 }
 
 declare interface IScrollbackProvider {
     getScrollbackLine(offset: number): GhosttyCell[] | null;
     getScrollbackLength(): number;
+    getScrollbackGraphemeString?(offset: number, col: number): string;
+}
+
+export declare interface ISearchResult {
+    /** Zero-based, newest first; -1 when cleared or no match was found. */
+    resultIndex: number;
+    resultCount: number;
 }
 
 export declare interface ITerminalAddon {
@@ -984,6 +1300,13 @@ export declare interface ITerminalCore {
     rows: number;
     element?: HTMLElement;
     textarea?: HTMLTextAreaElement;
+    /**
+     * Fires when the cell size changes: a font remeasurement, or a
+     * devicePixelRatio change remeasuring the whole-device-pixel cell, even at
+     * an unchanged CSS size. Pixel reports to the PTY follow the device-pixel
+     * canvas backing store (see Terminal.onFontMetricsChange).
+     */
+    onFontMetricsChange?: IEvent<void>;
 }
 
 export declare interface ITerminalDimensions {
@@ -1025,42 +1348,110 @@ declare interface ITerminalForOSC8Provider {
     };
     wasmTerm?: {
         getHyperlinkUri(row: number, col: number): string | null;
+        getScrollbackHyperlinkUri(offset: number, col: number): string | null;
         getScrollbackLength(): number;
     };
+    options?: BuiltInLinkOptions;
 }
 
-/**
- * Minimal terminal interface required by UrlRegexProvider
- */
-declare interface ITerminalForUrlProvider {
-    buffer: {
-        active: {
-            getLine(y: number): IBufferLineForUrlProvider | undefined;
-        };
-    };
+/** Minimal terminal interface required by UrlRegexProvider. */
+declare interface ITerminalForUrlProvider extends LineSource {
+    options?: BuiltInLinkOptions;
 }
 
 export declare interface ITerminalOptions {
+    /**
+     * Restore native state when opening. Use trusted bytes from snapshot() on
+     * the same libghostty-vt version; keep them unchanged until open() returns.
+     * Omitted dimensions keep their saved values. Construction only.
+     */
+    snapshot?: Uint8Array;
     cols?: number;
     rows?: number;
+    /**
+     * Blink the cursor while the terminal is focused (530 ms shown, 530 ms
+     * hidden). Output shows the cursor at once and restarts the period, at most
+     * once per 500 ms of output, so the cursor stays shown while a program
+     * writes. Unfocused, the cursor does not blink. A program's DECSCUSR
+     * overrides this. Default: false.
+     */
     cursorBlink?: boolean;
+    /**
+     * Cursor shape while the terminal is focused. A program's DECSCUSR overrides
+     * it. Unfocused, the cursor is a steady hollow block whatever the shape.
+     * Default: 'block'.
+     */
     cursorStyle?: 'block' | 'underline' | 'bar';
     theme?: ITheme;
+    /**
+     * Native scrollback budget in physical lines (default 10000).
+     * Positive values are approximate: Ghostty allocates/prunes whole pages, so
+     * retained history varies with page capacity, width and content. Zero disables
+     * history. Infinity removes the limit. Changes apply immediately and may
+     * discard history, including when the alternate screen is active.
+     */
     scrollback?: number;
     fontSize?: number;
     fontFamily?: string;
     allowTransparency?: boolean;
     convertEol?: boolean;
     disableStdin?: boolean;
+    /** Opt in to ConPTY key records when DEC mode 9001 is set. Kitty takes precedence. Default: false. */
+    win32InputMode?: boolean;
+    /**
+     * How links from the built-in providers (OSC8LinkProvider and
+     * UrlRegexProvider, including instances passed to registerLinkProvider())
+     * activate. 'modifier' (the default) needs Ctrl/Cmd+click. 'click' also
+     * accepts a plain click that starts and ends on the same cell without
+     * selecting text; Ctrl/Cmd+click still works, and Shift/Alt clicks stay with
+     * selection. The first click of a double or triple click on a link opens it
+     * before the later clicks select the word or line; drag or Shift+click to
+     * select link text without opening it. The protocol restrictions and
+     * onLinkActivate apply either way, and apps with mouse tracking keep their
+     * clicks. Copied links retain gesture checks if they keep the original
+     * activate function. Providers that replace it handle their own gestures.
+     * Read on each click, so it can be changed at runtime.
+     */
+    linkActivation?: 'modifier' | 'click';
+    /**
+     * Opens links that the built-in providers (plain text URLs and OSC 8
+     * hyperlinks) activate under linkActivation, instead of the default
+     * window.open(url, '_blank', 'noopener,noreferrer'). Called only for URLs the
+     * default would open: OSC 8 URIs must pass the built-in protocol allowlist and
+     * arrive normalised. Links from registerLinkProvider() keep their own
+     * activate(). Read on each activation, so it can be changed at runtime.
+     */
+    onLinkActivate?: (url: string, event: MouseEvent) => void;
+    /**
+     * Copy a mouse selection to the system clipboard when the button is
+     * released. Set false to leave the clipboard alone; onSelectionChange still
+     * fires, and copySelection(), the copy shortcut and onClipboardWrite (OSC 52)
+     * are unaffected. Can be changed at runtime. Default: true.
+     */
+    copyOnSelect?: boolean;
+    /**
+     * Focus the terminal when open() runs. Set false to leave focus where it is;
+     * focus() and pointer input still focus the terminal. Default: true.
+     */
+    autoFocus?: boolean;
+    /** @deprecated Logical scrolling now follows Ghostty immediately. Retained for source compatibility; no easing is applied. */
     smoothScrollDuration?: number;
-    onLinkClick?: (url: string, event: MouseEvent) => boolean;
     ghostty?: Ghostty;
 }
 
 export declare interface ITheme {
     foreground?: string;
     background?: string;
+    /**
+     * Cursor color. A program's OSC 12 overrides it. Unset, the cursor takes the
+     * terminal's foreground color.
+     */
     cursor?: string;
+    /**
+     * Color of the text under a block cursor. Unset, the terminal's background
+     * color at full opacity, or black or white, whichever contrasts more with the
+     * cursor, when the background is fully transparent.
+     */
     cursorAccent?: string;
     selectionBackground?: string;
     selectionForeground?: string;
@@ -1285,13 +1676,22 @@ export declare enum KeyAction {
  * Key Encoder - converts keyboard events into terminal escape sequences
  */
 export declare class KeyEncoder {
-    private exports;
-    private encoder;
-    constructor(exports: GhosttyWasmExports);
+    private readonly impl;
+    private disposed;
+    constructor(exports: RawExports);
     setOption(option: KeyEncoderOption, value: boolean | number): void;
     setKittyFlags(flags: KittyKeyFlags): void;
     encode(event: KeyEvent): Uint8Array;
+    /**
+     * Copy the terminal's key-encoding state (cursor-key and keypad modes,
+     * alt-escape prefix, modifyOtherKeys, Kitty flags) into this encoder. Also
+     * resets macOS option-as-alt and WIN32_INPUT to false, even in mode 9001.
+     * Set WIN32_INPUT after syncing if needed. The terminal must come from the
+     * same `Ghostty` instance.
+     */
+    syncFromTerminal(terminal: GhosttyTerminal): void;
     dispose(): void;
+    private assertLive;
 }
 
 /**
@@ -1303,7 +1703,8 @@ export declare enum KeyEncoderOption {
     IGNORE_KEYPAD_WITH_NUMLOCK = 2,// DEC mode 1035
     ALT_ESC_PREFIX = 3,// DEC mode 1036
     MODIFY_OTHER_KEYS_STATE_2 = 4,// xterm modifyOtherKeys
-    KITTY_KEYBOARD_FLAGS = 5
+    KITTY_KEYBOARD_FLAGS = 5,// Kitty protocol flags
+    WIN32_INPUT = 6
 }
 
 /**
@@ -1317,6 +1718,17 @@ export declare interface KeyEvent {
     composing?: boolean;
     utf8?: string;
     unshiftedCodepoint?: number;
+    /** Optional Windows message data for WIN32_INPUT. VT infers omitted fields. */
+    win32?: {
+        /** WM_KEYDOWN/UP virtual key (0..255; zero means infer). */
+        virtualKey?: number;
+        /** Low byte of the scan code (0..255; zero means infer). */
+        scanCode?: number;
+        /** Extended-key bit, used only with a nonzero scan code. */
+        extended?: boolean;
+        /** WM_CHAR UTF-16 code unit; explicit zero means no character. */
+        unicodeChar?: number;
+    };
 }
 
 /**
@@ -1333,12 +1745,26 @@ declare enum KittyKeyFlags {
     ALL = 31
 }
 
+/** The buffer subset needed to map string matches back to screen cells. */
+declare interface LineSource {
+    buffer: {
+        active: {
+            getLine(y: number): Row | undefined;
+        };
+    };
+    wasmTerm?: {
+        getLogicalLine(x: number, y: number): IBufferRange_2 | undefined;
+    };
+}
+
 /**
  * Manages link detection across multiple providers with intelligent caching
  */
 export declare class LinkDetector {
     private terminal;
     private providers;
+    private generation;
+    /* Excluded from this release type: revision */
     private linkCache;
     private scannedRows;
     constructor(terminal: ITerminalForLinkDetector);
@@ -1399,11 +1825,6 @@ export declare enum Mods {
 }
 
 /**
- * InputHandler class
- * Attaches keyboard event listeners to a container and converts
- * keyboard events to terminal input data
- */
-/**
  * Mouse tracking configuration
  */
 declare interface MouseTrackingConfig {
@@ -1411,7 +1832,9 @@ declare interface MouseTrackingConfig {
     hasMouseTracking: () => boolean;
     /** Check if SGR extended mouse mode is enabled (mode 1006) */
     hasSgrMouseMode: () => boolean;
-    /** Get cell dimensions for pixel to cell conversion */
+    /** Host-owned controls or disabled stdin temporarily exclude application input. */
+    isReportingEnabled?: () => boolean;
+    /** Cell size in device pixels (whole pixels for the native encoder) */
     getCellDimensions: () => {
         width: number;
         height: number;
@@ -1421,7 +1844,153 @@ declare interface MouseTrackingConfig {
         left: number;
         top: number;
     };
+    /** Device pixels per CSS pixel (default 1: cell dimensions in CSS pixels) */
+    getPixelRatio?: () => number;
 }
+
+/**
+ * One terminal-to-host effect, in the order the native parser produced it.
+ * `reply` chunks are the same ≤256-byte, UTF-8-safe strings `readResponse()`
+ * returns; other events split them at their position.
+ */
+declare type NativeHostEvent = TerminalReport | {
+    readonly type: 'reply';
+    readonly data: string;
+}
+/** One BEL (0x07) executed by the parser; never an OSC/DCS terminator. */
+| {
+    readonly type: 'bell';
+}
+/** OSC 0/2 set the title (also an unchanged or empty one); copied when it happened. */
+| {
+    readonly type: 'title';
+    readonly title: string;
+}
+/** Decoded text an application wrote to the standard clipboard (OSC 52 and equivalents). */
+| {
+    readonly type: 'clipboard-write';
+    readonly text: string;
+};
+
+/**
+ * One host pointer event for the native mouse encoder. The encoder decides
+ * from the terminal's current modes whether and how the event is reported
+ * (tracking mode, format, motion dedup, out-of-view drops).
+ */
+declare interface NativeMouseEvent {
+    action: 'press' | 'release' | 'motion';
+    /** `null` = motion without a pressed button. `four`..`seven` are wheel buttons. */
+    button: 'left' | 'middle' | 'right' | 'four' | 'five' | 'six' | 'seven' | 'eight' | 'nine' | null;
+    /**
+     * Device pixels (CSS pixels from the canvas origin times the devicePixelRatio,
+     * like Ghostty's physical pixels); negative or beyond the grid is allowed.
+     */
+    x: number;
+    y: number;
+    /** Whole device-pixel cell size; the grid is `cols * cellWidth` x `rows * cellHeight`, unpadded. */
+    cellWidth: number;
+    cellHeight: number;
+    mods: Mods;
+    /**
+     * Whether a physical button is held after this DOM event (true for a press,
+     * false for the release of the last button). Wheel events are not held buttons.
+     */
+    anyButtonPressed: boolean;
+}
+
+/**
+ * Live renderer view of the visible native viewport: the rows of upstream's
+ * RenderState (src/terminal/render.zig:511-609 @246f7028)
+ * for wherever the active screen's viewport currently is, in the renderer's
+ * read shape (`IRenderable` in lib/renderer.ts). One stable object per
+ * terminal; every read reflects the terminal now (refreshed lazily), and
+ * `getScrollState()` describes the same rows. Holds are not applied here:
+ * select a held frame with the facade's `getPresentation()` first.
+ */
+declare interface NativeRenderView {
+    getDimensions(): {
+        cols: number;
+        rows: number;
+    };
+    /** Same as the terminal's `getScrollState()`: the position of the rows below. */
+    getScrollState(): NativeScrollState;
+    /** Live history length (rows above the active area). */
+    getScrollbackLength(): number;
+    /** Copies of one visible row (viewport y), or null if out of range. */
+    getLine(y: number): GhosttyCell[] | null;
+    /**
+     * Viewport-relative cursor. `x/y` (= `viewportX/Y`) are viewport
+     * coordinates. When the cursor's row is not visible, `visible` is false,
+     * `viewportX/Y` are -1 and `x/y` keep the active-area position (never drawn).
+     */
+    getCursor(): RenderStateCursor;
+    /** Default and cursor colors the rows below resolve against. */
+    getColors(): RenderViewColors;
+    /** Full grapheme cluster of a visible cell (' ' when empty). */
+    getGraphemeString(row: number, col: number): string;
+    /** Hyperlink URI of a visible cell, or null. */
+    getHyperlinkUri(row: number, col: number): string | null;
+    isRowDirty(y: number): boolean;
+    needsFullRedraw(): boolean;
+    /** Called by the renderer after painting this view (marks the render state clean). */
+    clearDirty(): void;
+}
+
+/**
+ * A native viewport command, upstream `Terminal.ScrollViewport`
+ * (src/terminal/Terminal.zig:2809-2854 @246f7028):
+ * `top` = oldest retained row, `bottom` = follow the active area, `delta` =
+ * rows down (negative is up), `prompt` = signed OSC 133 prompt count,
+ * `row` = absolute first visible row (the
+ * `NativeScrollState.offset` space). Native `PageList.scroll` clamps and
+ * decides whether the result follows the active area.
+ */
+declare type NativeScrollCommand = {
+    kind: 'top' | 'bottom';
+} | {
+    kind: 'delta';
+    rows: number;
+} | {
+    kind: 'prompt';
+    count: number;
+} | {
+    kind: 'row';
+    row: number;
+};
+
+/**
+ * The active screen's native viewport position: upstream
+ * `PageList.Scrollbar` (src/terminal/PageList.zig:3811-3879 @246f7028, read
+ * through GHOSTTY_TERMINAL_DATA_SCROLLBAR) plus which screen it belongs to and
+ * whether the viewport follows the active area (`PageList.viewport == .active`,
+ * GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE). Rows count from the oldest retained
+ * row: `offset` is the first visible row, `total - len` the first active row.
+ * Upstream has no change notification; poll once per frame or write batch and
+ * diff (include/ghostty/vt/terminal.h:2489-2505).
+ */
+declare type NativeScrollState = {
+    screen: 'primary' | 'alternate';
+    total: number;
+    offset: number;
+    len: number;
+    following: boolean;
+};
+
+/** A search borrows one terminal. No handles or untracked grid refs escape. */
+declare interface NativeSearch {
+    find(needle: string, direction: 'next' | 'previous'): {
+        resultIndex: number;
+        resultCount: number;
+    } | null;
+    /** True if this removed the current selection. */
+    dispose(): boolean;
+}
+
+/** Unclamped surface position; Ghostty uses subcell pixels and off-grid drags. */
+declare type NativeSelectionEvent = Pick<NativeMouseEvent, 'x' | 'y' | 'cellWidth' | 'cellHeight'> & {
+    type: 'PRESS' | 'DRAG' | 'RELEASE' | 'AUTOSCROLL_TICK';
+    timeMs: number;
+};
 
 /**
  * OSC 8 Hyperlink Provider
@@ -1446,6 +2015,72 @@ export declare class OSC8LinkProvider implements ILinkProvider {
     dispose(): void;
 }
 
+declare class Preedit {
+    /** The text of the composition, as reported by the input method. */
+    readonly text: string;
+    readonly cells: readonly PreeditCell[];
+    constructor(
+    /** The text of the composition, as reported by the input method. */
+    text: string, cells: readonly PreeditCell[]);
+    /** Build the preedit for measured clusters, or null when nothing has a cell. */
+    static fromClusters(text: string, clusters: readonly PreeditCluster[]): Preedit | null;
+    /** The width in cells of all units. */
+    width(): number;
+    /**
+     * Place the preedit at column `start` of a row whose last column is `max`.
+     * Leading units are dropped once the text is wider than the space from
+     * `start`, and the result shifts left to end at `max`. This keeps upstream's
+     * exact arithmetic: the unit that first overflows is still drawn and the
+     * shift makes room for it, so text wider than the whole row can still end
+     * past `max` (the renderer clips it to the row).
+     */
+    range(start: number, max: number): PreeditRange;
+}
+
+/** One drawn unit of preedit text (upstream `Preedit.Codepoint`). */
+declare interface PreeditCell {
+    readonly text: string;
+    readonly wide: boolean;
+}
+
+/** One cell-start unit of measured text. */
+declare interface PreeditCluster {
+    /** Slice of the measured string; slices concatenate back to it. */
+    text: string;
+    /** Terminal cells the cluster occupies. */
+    width: 0 | 1 | 2;
+}
+
+/** Inclusive columns of a placed preedit and the first cell drawn. */
+declare interface PreeditRange {
+    readonly start: number;
+    readonly end: number;
+    readonly cellOffset: number;
+}
+
+/** OSC 7501. Text is plain, untrusted application output. An empty id is the root. */
+export declare interface ProgramStatus {
+    state: 'idle' | 'working' | 'done' | 'blocked' | 'error' | 'clear';
+    kind: 'none' | 'permission' | 'question' | 'auth';
+    /** 0–100 or null when indeterminate. */
+    progress: number | null;
+    id: string;
+    app: string;
+    title: string;
+    message: string;
+}
+
+/** OSC 9;4. A missing percentage is distinct from zero. */
+export declare interface ProgressReport {
+    state: 'remove' | 'set' | 'error' | 'indeterminate' | 'pause';
+    progress: number | null;
+}
+
+/** Raw instance exports, as handed to the public constructors. */
+declare type RawExports = WebAssembly.Exports & {
+    memory: WebAssembly.Memory;
+};
+
 export declare interface RendererOptions {
     fontSize?: number;
     fontFamily?: string;
@@ -1456,7 +2091,7 @@ export declare interface RendererOptions {
 }
 
 /**
- * Colors from RenderState (12 bytes packed)
+ * Default colors from RenderState (`cursor` is null when unset).
  */
 declare interface RenderStateColors {
     background: RGB;
@@ -1465,8 +2100,8 @@ declare interface RenderStateColors {
 }
 
 /**
- * Cursor state from RenderState (8 bytes packed)
- * Layout: x(u16) + y(u16) + viewport_x(i16) + viewport_y(i16) + visible(bool) + blinking(bool) + style(u8) + _pad(u8)
+ * Cursor state from RenderState: position, viewport position, visibility
+ * (DECTCEM) and the DECSCUSR style/blink.
  */
 declare interface RenderStateCursor {
     x: number;
@@ -1476,6 +2111,23 @@ declare interface RenderStateCursor {
     visible: boolean;
     blinking: boolean;
     style: 'block' | 'underline' | 'bar';
+    /**
+     * The cursor is on the spacer tail of a wide character (RenderState
+     * `cursor.viewport.wide_tail`). Reported by render views only; when absent,
+     * the renderer derives it from the row.
+     */
+    wideTail?: boolean;
+}
+
+/**
+ * RenderState colors of a render view or held frame. `background` is null
+ * while the native default background is unset (the canvas theme shows);
+ * `cursor` is null when neither the configuration nor OSC 12 set one.
+ */
+declare interface RenderViewColors {
+    readonly foreground: RGB;
+    readonly background: RGB | null;
+    readonly cursor: RGB | null;
 }
 
 /**
@@ -1487,6 +2139,53 @@ export declare interface RGB {
     b: number;
 }
 
+declare interface Row {
+    length: number;
+    isWrapped?: boolean;
+    getCell(x: number): Cell | undefined;
+}
+
+/**
+ * A cell in the active screen's SCREEN space: `x` is the column, `y` counts
+ * rows from the oldest retained history row (history rows first, then the
+ * active area). This is the same row space as ghostty-web's absolute buffer
+ * rows on the active screen.
+ */
+declare interface ScreenPoint {
+    x: number;
+    y: number;
+}
+
+/** Terminal-owned selection endpoints; `start` is the anchor and may follow `end`. */
+declare interface ScreenSelection {
+    start: ScreenPoint;
+    end: ScreenPoint;
+}
+
+/**
+ * Literal UTF-8 search of Ghostty's active screen and its scrollback. ASCII
+ * letters match case-insensitively. Each step synchronously catches up with
+ * terminal changes, wraps at the ends and selects just the current match.
+ */
+export declare class SearchAddon implements ITerminalAddon {
+    private terminal?;
+    private search?;
+    private readonly results;
+    private generation;
+    /** A snapshot after each find or clear, not a subscription to terminal writes. */
+    readonly onDidChangeResults: IEvent<ISearchResult>;
+    activate(terminal: Terminal): void;
+    /** Start with the newest match and move toward older content. */
+    findNext(needle: string): boolean;
+    /** Start with the oldest match and move toward newer content. */
+    findPrevious(needle: string): boolean;
+    /** End the search without removing a selection made since the last match. */
+    clear(): void;
+    dispose(): void;
+    private release;
+    private find;
+}
+
 export declare interface SelectionCoordinates {
     startCol: number;
     startRow: number;
@@ -1495,40 +2194,30 @@ export declare interface SelectionCoordinates {
 }
 
 export declare class SelectionManager {
-    private terminal;
-    private renderer;
-    private wasmTerm;
-    private textarea;
-    private selectionStart;
-    private selectionEnd;
-    private isSelecting;
-    private mouseDownTarget;
-    private mouseButtonsPressed;
+    private readonly terminal;
+    private readonly renderer;
+    private readonly wasmTerm;
+    private readonly textarea;
+    private readonly requestRender;
+    /** Last pointer location while the browser owns a left-button drag. */
+    private pointer?;
+    private pressedCanvas;
+    private autoScrollInterval;
+    private paintedCoords;
     private dirtySelectionRows;
     private selectionChangedEmitter;
-    private boundMouseUpHandler;
-    private boundContextMenuHandler;
-    private boundClickHandler;
-    private boundDocumentMouseMoveHandler;
-    private autoScrollInterval;
-    private autoScrollDirection;
-    private static readonly AUTO_SCROLL_EDGE_SIZE;
+    private registeredListeners;
+    private contextMenuTimeout;
+    private contextMenuReset;
+    constructor(terminal: Terminal, renderer: CanvasRenderer, wasmTerm: GhosttyTerminal, textarea: HTMLTextAreaElement, requestRender?: () => void);
+    /** Public select* methods supply absolute buffer rows, not pointer events. */
+    private selectRange;
     /**
-     * Get current viewport Y position (how many lines scrolled into history)
+     * Rows painted last frame need a redraw when the selection moved or
+     * vanished, whatever replaced it: a new select()/selectLines() range, a
+     * native selection following its content, or one the terminal dropped.
      */
-    private getViewportY;
-    /**
-     * Convert viewport row to absolute buffer row
-     * Absolute row is an index into combined buffer: scrollback (0 to len-1) + screen (len to len+rows-1)
-     */
-    private viewportRowToAbsolute;
-    /**
-     * Convert absolute buffer row to viewport row (may be outside visible range)
-     */
-    private absoluteRowToViewport;
-    private static readonly AUTO_SCROLL_SPEED;
-    private static readonly AUTO_SCROLL_INTERVAL;
-    constructor(terminal: Terminal, renderer: CanvasRenderer, wasmTerm: GhosttyTerminal, textarea: HTMLTextAreaElement);
+    private trackPainted;
     /**
      * Get the selected text as a string
      */
@@ -1603,75 +2292,24 @@ export declare class SelectionManager {
      * Cleanup resources
      */
     dispose(): void;
-    /**
-     * Check if SGR mouse format (DEC mode 1006) is enabled.
-     * When 1006 is not enabled, applications expect X10 format which we don't yet support.
-     * Returns true if SGR mode is enabled, false otherwise.
-     */
-    private hasSGRMouseMode;
-    /**
-     * Check if motion events should be reported based on tracking mode.
-     * - Mode 1000 (NORMAL): Only button press/release, no motion
-     * - Mode 1002 (BUTTON): Motion only while button is held
-     * - Mode 1003 (ANY): All motion events
-     */
-    private shouldReportMotion;
-    /**
-     * Map browser button codes to SGR button codes.
-     * Only buttons 0, 1, 2 are valid; others return null.
-     */
-    private mapButton;
-    /**
-     * Encode modifier keys into button code.
-     * Shift: +4, Alt/Meta: +8, Ctrl: +16
-     */
-    private encodeModifiers;
-    /**
-     * Generate SGR mouse sequence and send to terminal.
-     * SGR format: CSI < button ; col ; row M (press) or m (release)
-     * Button code includes: base button (0-2) + motion flag (32) + modifiers (4/8/16) + scroll (64/65)
-     *
-     * Only sends if DEC mode 1006 (SGR) is enabled. Without 1006, applications expect
-     * X10 format which encodes differently and has coordinate limits.
-     */
-    private sendMouseEvent;
-    /**
-     * Send scroll wheel event with modifiers.
-     */
-    private sendScrollEvent;
-    /**
-     * Attach mouse event listeners to canvas
-     */
+    /** Add a listener that dispose() removes. */
+    private listen;
+    /** Cancel the delayed context-menu restore; restores the textarea if armed. */
+    private cancelContextMenuReset;
+    /** Native tracking owns pointer input unless the host's Shift-selection policy applies. */
+    private applicationOwnsMouse;
+    /** Attach mouse event listeners to canvas. */
     private attachEventListeners;
-    /**
-     * Mark current selection rows as dirty for redraw
-     */
-    private markCurrentSelectionDirty;
-    /**
-     * Update auto-scroll based on mouse Y position within canvas
-     */
-    private updateAutoScroll;
-    /**
-     * Start auto-scrolling in the given direction
-     */
-    private startAutoScroll;
-    /**
-     * Stop auto-scrolling
-     */
+    private gesture;
+    private drag;
+    private canScroll;
     private stopAutoScroll;
-    /**
-     * Convert pixel coordinates to terminal cell coordinates
-     */
-    private pixelToCell;
+    /* Excluded from this release type: cancelGesture */
     /**
      * Normalize selection coordinates (handle backward selection)
      * Returns coordinates in VIEWPORT space for rendering, clamped to visible area
      */
     private normalizeSelection;
-    /**
-     * Get word boundaries at a cell position
-     */
-    private getWordAtCell;
     /**
      * Copy text to clipboard
      *
@@ -1690,10 +2328,12 @@ export declare class SelectionManager {
      * Copy using legacy execCommand (fallback for older browsers)
      */
     private copyWithExecCommand;
-    /**
-     * Request a render update (triggers selection overlay redraw)
-     */
-    private requestRender;
+}
+
+/** A position on the canvas in device pixels from its top-left corner. */
+declare interface SurfacePoint {
+    x: number;
+    y: number;
 }
 
 export declare class Terminal implements ITerminalCore {
@@ -1703,28 +2343,55 @@ export declare class Terminal implements ITerminalCore {
     textarea?: HTMLTextAreaElement;
     readonly buffer: IBufferNamespace;
     readonly unicode: IUnicodeVersionProvider;
-    readonly options: Required<ITerminalOptions>;
+    readonly options: Required<Omit<ITerminalOptions, 'snapshot' | 'onLinkActivate'>> & Pick<ITerminalOptions, 'onLinkActivate'>;
+    private snapshotOptions?;
     private ghostty?;
     wasmTerm?: GhosttyTerminal;
     renderer?: CanvasRenderer;
     private inputHandler?;
     private selectionManager?;
     private canvas?;
-    private compositionPreview?;
+    private compositionSink?;
+    private hasPreedit;
+    private surface?;
+    private termio?;
+    private rendererThread?;
+    private visible;
+    private redrawAll;
+    private writeCallbacks;
+    private browserSurface?;
+    private scrollbar?;
     private linkDetector?;
     private currentHoveredLink?;
+    private hoveredLinkTop;
     private mouseMoveThrottleTimeout?;
     private pendingMouseMove?;
+    private hoverGeneration;
+    private linkPress?;
     private dataEmitter;
+    private binaryEmitter;
     private resizeEmitter;
     private bellEmitter;
     private selectionChangeEmitter;
     private keyEmitter;
+    private programStatusEmitter;
+    private clipboardWriteEmitter;
+    private progressEmitter;
+    private resizeRequestEmitter;
     private titleChangeEmitter;
     private scrollEmitter;
     private renderEmitter;
     private cursorMoveEmitter;
+    private fontMetricsChangeEmitter;
     readonly onData: IEvent<string>;
+    /**
+     * Non-UTF-8 native mouse input, using xterm's binary-string convention.
+     * Each character is one byte (0..255): use Uint8Array.from(data, c => c.charCodeAt(0))
+     * for WebSocket input, or Buffer.from(data, 'latin1') for a Node PTY. Never UTF-8
+     * encode this channel. Ordinary input remains onData; without a subscriber,
+     * unsafe raw reports continue to be withheld for string-only consumers.
+     */
+    readonly onBinary: IEvent<string>;
     readonly onResize: IEvent<{
         cols: number;
         rows: number;
@@ -1733,41 +2400,71 @@ export declare class Terminal implements ITerminalCore {
     readonly onSelectionChange: IEvent<void>;
     readonly onKey: IEvent<IKeyEvent>;
     readonly onTitleChange: IEvent<string>;
+    /** OSC 7501 reports. Ghostty answers capability queries only while subscribed. */
+    readonly onProgramStatus: IEvent<ProgramStatus>;
+    /** OSC 9;4 progress from the running application. */
+    readonly onProgress: IEvent<ProgressReport>;
+    /**
+     * Decoded text the running application asked to place on the system
+     * clipboard with OSC 52 (`c`, an empty or a numbered selection; upstream
+     * Ghostty delivers iTerm2 OSC 1337 Copy and Kitty OSC 5522 text writes the
+     * same way). The text is untrusted output. Ghostty-web never touches the
+     * clipboard itself and accepts these writes only while subscribed.
+     * Clipboard queries, clears, the primary and selection clipboards, invalid
+     * base64 and invalid UTF-8 are ignored.
+     */
+    readonly onClipboardWrite: IEvent<string>;
+    /** CSI 8;rows;cols t requests are advisory. Only the host decides whether to resize. */
+    readonly onResizeRequest: IEvent<WindowResizeRequest>;
     readonly onScroll: IEvent<number>;
+    /**
+     * Fires after the canvas repaints rows, with the inclusive range of viewport
+     * rows repainted. Frames that repaint no rows do not fire it: idle wakeups,
+     * and a synchronized-output (mode 2026) frame already on screen while the
+     * application holds it. Paints in one task are coalesced into one event,
+     * delivered in a microtask of that task: after the terminal finishes the
+     * write, frame or resize that painted, and before the browser presents it.
+     */
     readonly onRender: IEvent<{
         start: number;
         end: number;
     }>;
     readonly onCursorMove: IEvent<void>;
+    /**
+     * The cell size changed because `remeasureFont()` found new font metrics, or
+     * because a devicePixelRatio change (zoom, another display) remeasured the
+     * whole-device-pixel cell, also when its CSS size stayed the same (1x to 2x).
+     * `cols` and `rows` are unchanged; hosts that size the grid to a container
+     * refit here. FitAddon does this itself while its last fit is current.
+     *
+     * Pixel sizes reported to applications (XTWINOPS 14/16 t, in-band resize
+     * mode 2048, SGR-pixel mouse) are device pixels: the canvas backing store
+     * (`renderer.getCanvas().width` x `.height`), not its CSS size, which
+     * differs at any devicePixelRatio other than 1. A host that sets the PTY's
+     * pixel size (TIOCSWINSZ `ws_xpixel`/`ws_ypixel`) should send the backing
+     * store size after `open()`, each resize or font option change, and this
+     * event, so the two agree.
+     */
+    readonly onFontMetricsChange: IEvent<void>;
     private isOpen;
     private isDisposed;
-    private animationFrameId?;
-    private _isResizing;
-    private _writeQueue;
-    private _resizeFlushFrameId?;
+    private awaitingEcho;
+    /** Rows painted since onRender was last delivered (see queueRenderEvent). */
+    private pendingRender?;
+    /** Device-pixel cell and ratio last reported to the native terminal. */
+    private syncedCell?;
+    private cellSyncQueued;
     private addons;
     private customKeyEventHandler?;
     private currentTitle;
-    viewportY: number;
-    private targetViewportY;
-    private scrollAnimationStartTime?;
-    private scrollAnimationStartY?;
-    private scrollAnimationFrame?;
+    private resizeDepth;
+    private resizeGeneration;
     private customWheelEventHandler?;
-    private linkClickHandler?;
     private lastCursorY;
-    private isDraggingScrollbar;
-    private scrollbarDragStart;
-    private scrollbarDragStartViewportY;
-    private scrollbarVisible;
-    private scrollbarOpacity;
-    private scrollbarHideTimeout?;
-    private readonly SCROLLBAR_HIDE_DELAY_MS;
-    private readonly SCROLLBAR_FADE_DURATION_MS;
-    private snapshotCells;
-    private snapshotCursor;
-    private snapshotDirty;
-    private snapshotBuffer;
+    /** Compatibility offset from bottom; native position is owned by PageList. */
+    get viewportY(): number;
+    set viewportY(value: number);
+    private get isDraggingScrollbar();
     constructor(options?: ITerminalOptions);
     /**
      * Handle runtime option changes (called when options are modified after terminal is open)
@@ -1780,14 +2477,26 @@ export declare class Terminal implements ITerminalCore {
      */
     private handleFontChange;
     /**
-     * Parse a CSS color string to 0xRRGGBB format.
-     * Returns 0 if the color is undefined or invalid.
+     * Apply `options.theme` in place, with the same policy as the constructor
+     * (missing entries fall back to the defaults). The terminal updates its
+     * default colors and palette without touching the buffer, history,
+     * selection, parser or active SGR state; the renderer repaints with the new
+     * theme on its next live frame (a synchronized-output frame being presented
+     * keeps its colors until the hold ends).
      */
+    private handleThemeChange;
+    /**
+     * Native pixel reports (XTWINOPS 14/16 t, mode 2048, SGR-pixel mouse) use
+     * device pixels, like Ghostty's physical pixels: the same units the native
+     * mouse and selection encoders receive (see InputHandler, SelectionManager).
+     */
+    private syncNativeCellSize;
+    /** Lazily created, detached 1px canvas for browser CSS color normalization. */
+    private cssColorContext?;
+    /** Parse supported CSS RGB colors; missing/invalid is distinct from explicit black. */
     private parseColorToHex;
     /**
      * Convert terminal options to WASM terminal config.
-     * Merges user theme with DEFAULT_THEME to ensure all colors are set,
-     * preventing WASM from falling back to its internal palette.
      */
     private buildWasmConfig;
     /**
@@ -1798,17 +2507,35 @@ export declare class Terminal implements ITerminalCore {
      */
     open(parent: HTMLElement): void;
     /**
+     * Capture the complete native VT state (including history and unfinished
+     * input) as owned bytes. The upstream format is version-specific.
+     */
+    snapshot(): Uint8Array;
+    /**
+     * Measure the font again and repaint every row, keeping `cols` and `rows`.
+     * The terminal calls this when `document.fonts` finishes loading faces; call
+     * it when a font becomes usable without that event (for example a FontFace
+     * that was loaded before being added to `document.fonts`). When the cell size
+     * changes, the canvas and the reported cell pixel size follow and
+     * `onFontMetricsChange` fires. Does nothing before `open()` or after `dispose()`.
+     */
+    remeasureFont(): void;
+    /**
      * Write data to terminal
      */
     write(data: string | Uint8Array, callback?: () => void): void;
     /**
-     * Internal write implementation (extracted from write())
+     * Stop parsing at a native VT boundary. Resume with data.subarray(result.consumed).
+     * Requesting `ground` while already there consumes zero bytes.
      */
+    writeUntil(data: Uint8Array, boundaries: readonly VTBoundary[]): VTWriteResult;
     private writeInternal;
     /**
      * Write data with newline
      */
     writeln(data: string | Uint8Array, callback?: () => void): void;
+    /** Resume following only actual user input, before a possibly synchronous PTY echo. */
+    private prepareUserInput;
     /**
      * Paste text into terminal (triggers bracketed paste if supported)
      */
@@ -1822,37 +2549,47 @@ export declare class Terminal implements ITerminalCore {
     input(data: string, wasUserInput?: boolean): void;
     /**
      * Resize terminal
-     *
-     * Note: We pause the render loop and queue writes during resize to prevent
-     * race conditions. The WASM terminal reallocates internal buffers during
-     * resize, and if the render loop or writes access those buffers concurrently,
-     * it can cause a crash.
      */
     resize(cols: number, rows: number): void;
-    /**
-     * Flush queued writes that were blocked during resize
-     */
-    private flushWriteQueue;
     /**
      * Clear terminal screen
      */
     clear(): void;
     /**
-     * Reset terminal state
+     * Perform a full terminal reset (RIS, like xterm.js `reset()`).
+     *
+     * Contract:
+     * - The reset happens in place on the same WASM terminal handle, so every
+     *   component keeps a valid reference (no freed or stale wrapper).
+     * - Screen and scrollback are cleared, the primary screen is active, the
+     *   cursor is at the home position and visible, and all terminal modes,
+     *   charsets, tab stops, scroll region and keyboard protocol state return to
+     *   their defaults. ghostty-web's default of grapheme clustering (mode 2027)
+     *   is re-applied.
+     * - Construction-time configuration is kept: theme colors, palette and
+     *   scrollback limit, dimensions and all options.
+     * - Host state is cleared: selection, viewport (scrolled back to the bottom,
+     *   firing `onScroll` if it moved), hovered links, link cache and title.
+     * - Any partially received escape sequence is discarded.
      */
     reset(): void;
     /**
-     * Focus terminal input
+     * Focus terminal input. The focused terminal draws its cursor in its
+     * configured or DECSCUSR shape; regaining focus shows a blinking cursor at
+     * once and restarts its blink period.
      */
     focus(): void;
     /**
-     * Blur terminal (remove focus)
+     * Blur terminal (remove focus). Unfocused, the cursor is a steady hollow
+     * block whatever its shape or blink setting.
      */
     blur(): void;
     /**
      * Load an addon
      */
     loadAddon(addon: ITerminalAddon): void;
+    /* Excluded from this release type: syncSelectionViewport */
+    /* Excluded from this release type: notifySearchSelection */
     /**
      * Get the selected text as a string
      */
@@ -1889,47 +2626,20 @@ export declare class Terminal implements ITerminalCore {
      * Get the current viewport Y position.
      *
      * This is the number of lines scrolled back from the bottom of the
-     * scrollback buffer. It may be fractional during smooth scrolling.
+     * scrollback buffer. Logical positions are whole rows.
      */
     getViewportY(): number;
     getSelectionPosition(): IBufferRange | undefined;
     /**
      * Attach a custom keyboard event handler
-     * Returns: true = terminal handles it (preventDefault)
-     *          false = let event bubble to host (VS Code)
-     *          undefined = continue with default terminal processing
+     * Returns true to prevent default handling
      */
-    attachCustomKeyEventHandler(customKeyEventHandler: (event: KeyboardEvent) => boolean | undefined): void;
+    attachCustomKeyEventHandler(customKeyEventHandler: (event: KeyboardEvent) => boolean): void;
     /**
      * Attach a custom wheel event handler (Phase 2)
      * Returns true to prevent default handling
      */
     attachCustomWheelEventHandler(customWheelEventHandler?: (event: WheelEvent) => boolean): void;
-    /**
-     * Load custom fonts and update terminal rendering.
-     *
-     * Call this after loading web fonts to ensure the terminal measures and
-     * renders with the correct font metrics. The terminal will re-measure
-     * fonts and trigger a full re-render.
-     *
-     * @example
-     * ```typescript
-     * // Option 1: Wait for specific fonts
-     * await document.fonts.load('16px "Fira Code"');
-     * terminal.loadFonts();
-     *
-     * // Option 2: Wait for all fonts
-     * await document.fonts.ready;
-     * terminal.loadFonts();
-     *
-     * // Option 3: Use FontFace API
-     * const font = new FontFace('Fira Code', 'url(/fonts/FiraCode.woff2)');
-     * await font.load();
-     * document.fonts.add(font);
-     * terminal.loadFonts();
-     * ```
-     */
-    loadFonts(): void;
     /**
      * Register a custom link provider
      * Multiple providers can be registered to detect different types of links
@@ -1950,18 +2660,10 @@ export declare class Terminal implements ITerminalCore {
      * @param amount Number of lines to scroll (positive = down, negative = up)
      */
     scrollLines(amount: number): void;
-    /**
-     * Scroll viewport by a number of pages
-     * @param amount Number of pages to scroll (positive = down, negative = up)
-     */
     scrollPages(amount: number): void;
-    /**
-     * Scroll viewport to the top of the scrollback buffer
-     */
+    /** Navigate OSC 133 shell prompts relative to the top of the viewport. */
+    scrollPrompts(count: number): void;
     scrollToTop(): void;
-    /**
-     * Scroll viewport to the bottom (current output)
-     */
     scrollToBottom(): void;
     /**
      * Scroll viewport to a specific line in the buffer
@@ -1969,22 +2671,75 @@ export declare class Terminal implements ITerminalCore {
      */
     scrollToLine(line: number): void;
     /**
-     * Smoothly scroll to a target viewport position
-     * @param targetY Target viewport Y position (in lines, can be fractional)
-     */
-    private smoothScrollTo;
-    /**
-     * Animation loop for smooth scrolling
-     * Uses asymptotic approach - moves a fraction of remaining distance each frame
-     */
-    private animateScroll;
-    /**
      * Dispose terminal and clean up resources
      */
     dispose(): void;
     /**
-     * Start the render loop
+     * Stop every timer and animation frame owned by the terminal (idempotent).
      */
+    private stopTimersAndAnimations;
+    private activeElement;
+    /** Keep `beforeinput` on the contenteditable container from editing it. */
+    private handleContainerBeforeInput;
+    /** Focus the hidden textarea on canvas mousedown/touchend. */
+    private handleCanvasPointerFocus;
+    /** Put the focused container's caret in the composition sink. */
+    private handleContainerFocus;
+    /**
+     * A press on the container itself (its padding, not a child) would put the
+     * caret at the press point, outside the composition sink, where an IME
+     * inserts its text into the container's layout. Focus it with the caret in
+     * the sink instead, whether or not it already has focus.
+     */
+    private handleContainerPress;
+    private placeContainerCaret;
+    /** Drop committed composition text from the sink, keeping the caret there. */
+    private clearCompositionSink;
+    /**
+     * Show the IME composition at the cursor (null removes it). Display only:
+     * nothing reaches the terminal or the application until the IME commits.
+     * Like typing, starting, changing or ending one clears the selection
+     * (src/Surface.zig:2717-2726 @58deb5f).
+     */
+    private showPreedit;
+    /**
+     * Cancel the render loop
+     */
+    private cancelRenderLoop;
+    /** Immediate paints and scheduled frames share one set of visual deadlines. */
+    private render;
+    /**
+     * The renderer remeasures its device-pixel cell when the devicePixelRatio
+     * changes, while painting. The native cell size and onFontMetricsChange
+     * follow in a microtask, outside the paint: listeners may refit (resize)
+     * without reentering it, and a refit at the new size changes no cell, so
+     * it cannot queue another sync. The event fires for a new device-pixel cell
+     * even when its CSS size is unchanged (1x to 2x), so hosts can update the
+     * PTY's pixel size.
+     *
+     * A new device-pixel cell re-applies the size natively, which ends a
+     * synchronized-output hold like any resize. The paint that remeasured drew
+     * the held frame, so wake for a live one instead of leaving the held frame
+     * up until the hold timeout. A new ratio with the same device cell leaves
+     * the hold alone.
+     */
+    private queueCellSync;
+    /**
+     * Keep the input elements on the cursor cell: the browser anchors IME
+     * composition and candidate windows to the focused editable element. The
+     * cell is where the painted frame shows the cursor and places the preedit,
+     * so a synchronized-output hold keeps it on the held cursor. While scrolled
+     * back the cursor's row is below the viewport, so the bottom row stands in
+     * for it. Both stay inside the canvas so they never change the container's
+     * layout.
+     */
+    private syncInputPosition;
+    /**
+     * Paints happen inside writes, frames, resizes and resets, so listeners run
+     * in a microtask instead: they may write, resize or dispose without
+     * reentering half-updated state, and a paint they cause is a new event.
+     */
+    private queueRenderEvent;
     private startRenderLoop;
     /**
      * Get a line from native WASM scrollback buffer
@@ -1996,6 +2751,8 @@ export declare class Terminal implements ITerminalCore {
      * Implements IScrollbackProvider
      */
     getScrollbackLength(): number;
+    /** Cluster lookup paired with getScrollbackLine for renderer history rows. */
+    getScrollbackGraphemeString(offset: number, col: number): string;
     /**
      * Clean up components (called on dispose or error)
      */
@@ -2004,14 +2761,11 @@ export declare class Terminal implements ITerminalCore {
      * Assert terminal is open (throw if not)
      */
     private assertOpen;
-    /**
-     * Handle mouse move for link hover detection and scrollbar dragging
-     * Throttled to avoid blocking scroll events (except when dragging scrollbar)
-     */
+    /** Handle link hover motion, throttled independently from document-level scrollbar dragging. */
     private handleMouseMove;
-    /**
-     * Process mouse move for link detection (internal, called by throttled handler)
-     */
+    /** Link providers address the live buffer. Never hit-test a held presentation. */
+    private linkPosition;
+    private linkFrameIsCurrent;
     private processMouseMove;
     /**
      * Handle mouse leave to clear link hover
@@ -2025,55 +2779,7 @@ export declare class Terminal implements ITerminalCore {
      * Handle wheel events for scrolling (Phase 2)
      */
     private handleWheel;
-    /**
-     * Handle mouse down for scrollbar interaction
-     */
-    private handleMouseDown;
-    /**
-     * Handle mouse up for scrollbar drag
-     */
-    private handleMouseUp;
-    /**
-     * Process scrollbar drag movement
-     */
-    private processScrollbarDrag;
-    /**
-     * Show scrollbar with fade-in and schedule auto-hide
-     */
-    private showScrollbar;
-    /**
-     * Hide scrollbar with fade-out
-     */
-    private hideScrollbar;
-    /**
-     * Fade in scrollbar
-     */
-    private fadeInScrollbar;
-    /**
-     * Fade out scrollbar
-     */
-    private fadeOutScrollbar;
-    /**
-     * Process any pending terminal responses and emit them via onData.
-     *
-     * This handles escape sequences that require the terminal to send a response
-     * back to the PTY, such as:
-     * - DSR 6 (cursor position): Shell sends \x1b[6n, terminal responds with \x1b[row;colR
-     * - DSR 5 (operating status): Shell sends \x1b[5n, terminal responds with \x1b[0n
-     *
-     * Without this, shells like nushell that rely on cursor position queries
-     * will hang waiting for a response that never comes.
-     *
-     * Note: We loop to read all pending responses, not just one. This is important
-     * when multiple queries are processed in a single write() call (e.g., when
-     * buffered data is written all at once during terminal initialization).
-     */
     private processTerminalResponses;
-    /**
-     * Check for title changes in written data (OSC sequences)
-     * Simplified implementation - looks for OSC 0, 1, 2
-     */
-    private checkForTitleChange;
     /**
      * Query terminal mode state
      *
@@ -2094,41 +2800,6 @@ export declare class Terminal implements ITerminalCore {
      * Check if mouse tracking is enabled
      */
     hasMouseTracking(): boolean;
-    /**
-     * Set a snapshot of terminal state for playback mode.
-     * When a snapshot is set, the renderer will use the snapshot cells instead of
-     * reading from the WASM terminal. This enables direct terminal state injection
-     * for playback without re-parsing VT100 sequences.
-     *
-     * @param cells - Flat array of cells (row-major order: rows * cols cells)
-     * @param cursor - Cursor position {x, y}
-     *
-     * @example
-     * ```typescript
-     * // Set snapshot from a recording frame
-     * const cells: GhosttyCell[] = recordedFrame.cells;
-     * const cursor = { x: 10, y: 5 };
-     * terminal.setSnapshot(cells, cursor);
-     * ```
-     */
-    setSnapshot(cells: GhosttyCell[], cursor: {
-        x: number;
-        y: number;
-    }): void;
-    /**
-     * Clear the snapshot and return to normal WASM terminal rendering.
-     * Call this when exiting playback mode.
-     */
-    clearSnapshot(): void;
-    /**
-     * Check if a snapshot is currently set.
-     * @returns true if in snapshot/playback mode
-     */
-    hasSnapshot(): boolean;
-    /* Excluded from this release type: getSnapshotCells */
-    /* Excluded from this release type: getSnapshotCursor */
-    /* Excluded from this release type: isSnapshotDirty */
-    /* Excluded from this release type: clearSnapshotDirty */
 }
 
 /**
@@ -2136,42 +2807,68 @@ export declare class Terminal implements ITerminalCore {
  */
 export declare type TerminalHandle = number;
 
+declare type TerminalReport = {
+    type: 'program-status';
+    data: ProgramStatus;
+} | {
+    type: 'progress';
+    data: ProgressReport;
+} | {
+    type: 'resize-request';
+    data: WindowResizeRequest;
+};
+
 /**
- * URL Regex Provider
- *
- * Detects plain text URLs on a single line using regex.
- * Does not support multi-line URLs or file paths.
- *
- * Supported protocols:
- * - https://, http://
- * - mailto:
- * - ftp://, ssh://, git://
- * - tel:, magnet:
- * - gemini://, gopher://, news:
+ * Underline variants, numbered like upstream GhosttySgrUnderline.
  */
+export declare enum UnderlineStyle {
+    NONE = 0,
+    SINGLE = 1,
+    DOUBLE = 2,
+    CURLY = 3,
+    DOTTED = 4,
+    DASHED = 5
+}
+
+/** Detects plain text URLs across soft wraps, but not across shell prompt boundaries. */
 export declare class UrlRegexProvider implements ILinkProvider {
     private terminal;
     /**
-     * URL regex pattern
-     * Matches common protocols followed by valid URL characters
-     * Excludes file paths (no ./ or ../ or bare /)
+     * A bracketed IPv6 host may only directly follow the scheme. Word characters
+     * are Unicode-aware, like `\w` in Ghostty's native matcher (src/config/url.zig).
+     * This supports internationalized URLs but also includes adjacent prose when
+     * there is no separator. Use OSC 8 to specify an exact destination.
      */
     private static readonly URL_REGEX;
-    /**
-     * Characters to strip from end of URLs
-     * Common punctuation that's unlikely to be part of the URL
-     */
+    /** A closing `]` can only end an IPv6 host, so keep it. */
     private static readonly TRAILING_PUNCTUATION;
+    /** Text a URL may continue through: every URL_REGEX continuation character. */
+    private static readonly URL_RUN;
     constructor(terminal: ITerminalForUrlProvider);
-    /**
-     * Provide all regex-detected URLs on the given row
-     */
+    /** Provide all regex-detected URLs that touch the given row. */
     provideLinks(y: number, callback: (links: ILink[] | undefined) => void): void;
-    /**
-     * Convert a buffer line to plain text string
-     */
-    private lineToText;
     dispose(): void;
+}
+
+/** Parser stops accepted by writeUntil(). A stop may reach multiple boundaries. */
+export declare type VTBoundary = 'ground' | 'apc-start' | 'apc-end' | 'dcs-start' | 'dcs-end' | 'osc-start' | 'osc-end';
+
+export declare interface VTWriteResult {
+    /** Input bytes consumed, including the stopping byte. Can be zero at ground. */
+    consumed: number;
+    /** Empty if the input ended before a requested stop. */
+    reached: VTBoundary[];
+    /** If a byte ends one string and opens another, this identifies the one that ended. */
+    kind?: 'apc' | 'dcs' | 'osc';
+    introducer?: 'esc' | 'c1';
+    end?: 'st_esc' | 'st_c1' | 'cancelled' | 'aborted' | 'bel';
+    byte?: number;
+}
+
+/** CSI 8;rows;cols t. A zero dimension means keep its current value. */
+export declare interface WindowResizeRequest {
+    rows: number;
+    cols: number;
 }
 
 export { }

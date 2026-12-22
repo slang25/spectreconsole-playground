@@ -67,9 +67,9 @@ const outputDecoder = new TextDecoder();
  * Cursor only blinks when terminal is focused AND execution is running.
  */
 function updateCursorBlink() {
-    if (!terminal?.renderer?.setCursorBlink) return;
+    if (!terminal) return;
     const shouldBlink = isTerminalFocused && isExecutionRunning;
-    terminal.renderer.setCursorBlink(shouldBlink);
+    terminal.options.cursorBlink = shouldBlink;
 }
 
 /**
@@ -193,7 +193,7 @@ export async function startTerminal(containerId) {
     } catch (e) {
         console.warn('[sharedTerminal] Terminal font failed to load, using fallback:', e);
     }
-    terminal.loadFonts();
+    terminal.remeasureFont();
 
     // Fit after a brief delay
     setTimeout(() => fitAddon.fit(), 100);
@@ -211,11 +211,27 @@ export async function startTerminal(containerId) {
     resizeObserver.observe(containerElement);
     window.addEventListener('resize', handleResize);
 
+    // Leave Cmd/Meta shortcuts (reload, new tab, ...) to the browser; ghostty-web
+    // would otherwise swallow them and send the letter as input. Copy and paste
+    // still go through ghostty-web.
+    containerElement.addEventListener('keydown', (e) => {
+        if (e.metaKey && !e.ctrlKey && e.code !== 'KeyC' && e.code !== 'KeyV') {
+            e.stopImmediatePropagation();
+        }
+    }, { capture: true });
+
     // Handle keyboard input - write directly to the executor's input ring
     terminal.onData(data => {
         // Handle Ctrl+C specially - request cancellation (pure JS, no .NET roundtrip)
         if (data === '\x03') {
             executor.cancel();
+            return;
+        }
+
+        // Alt+<printable> arrives as ESC followed by the character
+        if (/^\x1b[^\x00-\x20\x7f]$/u.test(data)) {
+            const keyInfo = parseCharToKeyInfo(data.slice(1));
+            executor.writeKeyPacket(keyInfo.key, keyInfo.char, keyInfo.shift, true, false);
             return;
         }
 
